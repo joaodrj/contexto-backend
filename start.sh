@@ -11,54 +11,74 @@ curl -L "$MODEL_URL" -o "/tmp/data/$MODEL_FILENAME"
 
 MODEL_PATH="/tmp/data/$MODEL_FILENAME"
 
-# 1) Se for .gz (pelo nome ou pelo magic bytes), descompacta.
+# 1) Descompacta GZIP se necessário (checa extensão OU magic bytes 1f 8b)
 if echo "$MODEL_FILENAME" | grep -qi '\.gz$' || head -c2 "$MODEL_PATH" | od -An -t x1 | grep -q '1f 8b'; then
   echo "[start] detectado GZIP, descompactando..."
   gunzip -f "$MODEL_PATH"
   MODEL_PATH="${MODEL_PATH%.gz}"
 fi
 
-# 2) Se for ZIP (pelo nome ou pelos bytes 'PK'), extrai o primeiro .txt
+# 2) Extrai ZIP se necessário (checa extensão OU magic bytes 50 4b)
 if echo "$MODEL_FILENAME" | grep -qi '\.zip$' || head -c2 "$MODEL_PATH" | od -An -t x1 | grep -qi '50 4b'; then
   echo "[start] detectado ZIP, extraindo..."
-  # Usa Python para extrair de forma portátil
-  python - <<'PY'
-import sys, zipfile, os
-zp = sys.argv[1]
+  MODEL_PATH=$(
+    ZIP_FILE="$MODEL_PATH" python - <<'PY'
+import os, zipfile, sys
+zp = os.environ['ZIP_FILE']
 with zipfile.ZipFile(zp, 'r') as z:
-    # prioridade para .txt; senão pega o primeiro arquivo
-    names = z.namelist()
+    # pega o primeiro .txt; se não houver, pega o primeiro arquivo não-diretório
+    names = [n for n in z.namelist() if not n.endswith('/')]
+    if not names:
+        raise SystemExit("ZIP vazio")
     cand = next((n for n in names if n.lower().endswith('.txt')), names[0])
-    out = '/tmp/data/' + os.path.basename(cand)
-    z.extract(cand, '/tmp/data')
-    # move para raiz de /tmp/data
-    if '/tmp/data/' + cand != out:
-        os.replace('/tmp/data/' + cand, out)
-    print(out)
+    out_dir = '/tmp/data'
+    out_path = os.path.join(out_dir, os.path.basename(cand))
+    z.extract(cand, out_dir)
+    src = os.path.join(out_dir, cand)
+    # move para /tmp/data/<nome_base>
+    if src != out_path:
+        os.replace(src, out_path)
+    print(out_path)
 PY
-  MODEL_PATH=$(tail -n1)
+  )
 fi
 
-# 3) Agora MODEL_PATH deve apontar para um TXT. Converte Latin-1 -> UTF-8 (NILC costuma ser Latin-1).
+# 3) Converte para UTF-8 (muitos modelos NILC vêm em Latin-1)
 UTF8_FILE="${MODEL_PATH%.txt}.utf8.txt"
-echo "[start] convertendo para UTF-8 -> $UTF8_FILE"
-if iconv -f ISO-8859-1 -t UTF-8 "$MODEL_PATH" -o "$UTF8_FILE"; then
-  :
+echo "[start] convertendo encoding para UTF-8 -> $UTF8_FILE"
+if command -v iconv >/dev/null 2>&1; then
+  if ! iconv -f ISO-8859-1 -t UTF-8 "$MODEL_PATH" -o "$UTF8_FILE"; then
+    echo "[warn] iconv falhou; tentando via Python"
+    python - <<PY
+from pathlib import Path
+p = Path("$MODEL_PATH")
+data = p.read_bytes()
+for enc in ("latin1","utf-8"):
+    try:
+        txt = data.decode(enc)
+        break
+    except UnicodeDecodeError:
+        pass
+else:
+    txt = data.decode("latin1", errors="ignore")
+Path("$UTF8_FILE").write_text(txt, encoding="utf-8")
+PY
+  fi
 else
-  echo "[warn] iconv indisponível; convertendo via Python"
+  echo "[warn] iconv não encontrado; convertendo via Python"
   python - <<PY
 from pathlib import Path
 p = Path("$MODEL_PATH")
 data = p.read_bytes()
-# tenta latin1 -> utf8; se já for utf8, salva do jeito que está
-try:
-    txt = data.decode('latin1')
-except UnicodeDecodeError:
+for enc in ("latin1","utf-8"):
     try:
-        txt = data.decode('utf-8')
+        txt = data.decode(enc)
+        break
     except UnicodeDecodeError:
-        txt = data.decode('latin1', errors='ignore')
-Path("$UTF8_FILE").write_text(txt, encoding='utf-8')
+        pass
+else:
+    txt = data.decode("latin1", errors="ignore")
+Path("$UTF8_FILE").write_text(txt, encoding="utf-8")
 PY
 fi
 
